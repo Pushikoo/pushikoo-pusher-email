@@ -39,6 +39,7 @@ async def deliver(
     proxy = _proxy(ctx.proxy, account.security)
     seconds = account.timeout_seconds
     smtp = sock = None
+    connected = False
     sending = False
     try:
         async with asyncio.timeout(seconds):
@@ -53,21 +54,18 @@ async def deliver(
                 sock=sock,
             )
             await smtp.connect()
+            connected = True
             if account.username:
                 await smtp.login(account.username, account.password)
         async with asyncio.timeout(seconds):
             sending = True
-            refused, _ = await smtp.send_message(
+            await smtp.send_message(
                 email,
                 sender=account.from_address,
                 recipients=instance.to + instance.cc + instance.bcc,
                 timeout=seconds,
             )
-        if refused:
-            raise PluginError(
-                "smtp_partial_delivery",
-                "SMTP accepted only some recipients; check before resending",
-            )
+            sending = False
     except TimeoutError:
         # Includes aiosmtplib.SMTPTimeoutError and ProxyTimeoutError.
         raise
@@ -106,8 +104,16 @@ async def deliver(
             "smtp_failed", "SMTP operation failed; check account settings"
         ) from None
     finally:
-        # Do not turn a failed QUIT after a successful DATA into a second delivery.
+        # Match smtplib's graceful QUIT, but never turn a delivered message into
+        # a failure merely because the server closed the connection afterwards.
         if smtp:
-            smtp.close()
+            if connected:
+                try:
+                    async with asyncio.timeout(seconds):
+                        await smtp.quit()
+                except (TimeoutError, OSError, aiosmtplib.SMTPException):
+                    smtp.close()
+            else:
+                smtp.close()
         if sock:
             sock.close()

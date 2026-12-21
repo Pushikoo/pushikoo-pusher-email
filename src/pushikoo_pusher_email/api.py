@@ -1,12 +1,15 @@
 import asyncio
 import mimetypes
+from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import PureWindowsPath
+from urllib.parse import urlsplit
 
 from pushikoo_sdk import Message
 from pushikoo_sdk.context import CallContext
 from pushikoo_sdk.markdown import (
+    escape,
     format_message,
     parser,
     rewrite,
@@ -16,6 +19,33 @@ from pushikoo_sdk.markdown import (
 )
 
 from .config import AdapterConfig, InstanceConfig, SMTPAccount
+
+
+@dataclass
+class _ImageReference:
+    children: list
+    index: int
+    token: object
+    uri: str
+    alt: str
+
+
+@dataclass
+class _RelatedImage:
+    data: bytes
+    maintype: str
+    subtype: str
+    cid: str
+    filename: str
+
+
+@dataclass
+class _Attachment:
+    data: bytes
+    maintype: str
+    subtype: str
+    cid: str
+    filename: str
 
 
 def _filename(label: str, uri: str, mime: str) -> str:
@@ -28,33 +58,112 @@ def _filename(label: str, uri: str, mime: str) -> str:
     return name
 
 
-def _references(body: str) -> tuple[dict[str, str], dict[str, str], str]:
-    images = {}
-    attachments = {}
-    tokens = rewrite(parser().parse(body), None, False)
+def _first_heading(source: str) -> str | None:
+    tokens = rewrite(parser().parse(source), None, False)
+    for index, token in enumerate(tokens[:-1]):
+        if token.type != "heading_open" or tokens[index + 1].type != "inline":
+            continue
+        title = to_text(tokens[index + 1].content).strip()
+        if title:
+            return title
+    return None
+
+
+def _replacement(label: str, uri: str | None) -> list:
+    text = f"[图片：{label}]"
+    source = escape(text)
+    if uri:
+        source = f"[{source}]({escape(uri)})"
+    tokens = rewrite(parser().parse(source), None, False)
+    return next(token.children for token in tokens if token.type == "inline")
+
+
+def _document(body: str):
+    tokens = rewrite(parser(inspect=True).parse(body), None, False)
+    images = []
+    attachments: dict[str, tuple[str, list]] = {}
     for block in tokens:
         if block.type != "inline":
             continue
         children = block.children or []
         for index, token in enumerate(children):
-            if token.type == "image":
-                images.setdefault(token.attrs["src"], token.content)
+            if token.type == "text":
+                # The SDK parser has already decoded entities such as leading
+                # &#32;. Mark text literal so serialization cannot trim it.
+                token.meta["literal"] = True
+            elif token.type == "softbreak":
+                # StructText rendered every embedded newline as <br> in the old plugin.
+                token.type = "hardbreak"
+            elif token.type == "image":
+                token.meta["plain_source"] = token.attrs["src"]
+                images.append(
+                    _ImageReference(
+                        children,
+                        index,
+                        token,
+                        token.attrs["src"],
+                        to_text(token.content),
+                    )
+                )
             elif token.type == "link_open":
                 uri = token.attrs["href"]
                 if not uri.startswith("pushikoo://files/"):
                     continue
-                # A link and an image can point to the same file. Resolve links
-                # separately so an attachment never becomes a signed image URL.
+                label = []
+                for item in children[index + 1 :]:
+                    if item.type == "link_close":
+                        break
+                    if item.type in ("text", "code_inline"):
+                        label.append(item.content)
                 if uri not in attachments:
-                    label = []
-                    for item in children[index + 1 :]:
-                        if item.type == "link_close":
-                            break
-                        if item.type in ("text", "code_inline"):
-                            label.append(item.content)
-                    attachments[uri] = "".join(label)
-                token.attrs["href"] = "cid:attachment-" + uri.rsplit("/", 1)[-1]
-    return images, attachments, serialize(tokens) if attachments else body
+                    attachments[uri] = ("".join(label), [])
+                attachments[uri][1].append(token)
+    return tokens, images, attachments
+
+
+def _inline_text(children: list) -> str:
+    parts = []
+    for token in children:
+        if token.type in ("text", "code_inline"):
+            parts.append(token.content)
+        elif token.type == "image":
+            parts.append(
+                to_text(token.content)
+                or token.meta.get("plain_source", token.attrs["src"])
+            )
+        elif token.type in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif token.type == "html_inline":
+            parts.append("[x]" if "checked=" in token.content else "[ ]")
+    text = "".join(parts)
+    if (
+        len(children) >= 2
+        and children[0].type == "link_open"
+        and children[-1].type == "link_close"
+    ):
+        text += ": " + children[0].attrs["href"]
+    return text
+
+
+def _plain(tokens: list) -> str:
+    parts = []
+    for index, token in enumerate(tokens):
+        if token.type == "inline":
+            text = _inline_text(token.children or [])
+            if index and tokens[index - 1].type == "heading_open":
+                text += "\n"
+            parts.append(text)
+        elif token.type in ("fence", "code_block"):
+            parts.append(token.content)
+    return "\n\n".join(part for part in parts if part)
+
+
+def _mime(value: str) -> tuple[str, str, str]:
+    mime = value.partition(";")[0].strip().lower()
+    maintype, _, subtype = mime.partition("/")
+    if not maintype or not subtype:
+        maintype, subtype = "application", "octet-stream"
+    return mime, maintype, subtype
 
 
 async def build_email(
@@ -64,10 +173,12 @@ async def build_email(
 ) -> EmailMessage:
     instance = ctx.instance_config
     email = EmailMessage()
+    # Message.title replaces Detail.title, which Template.v1 rendered as ordinary
+    # text. Only a heading in the original body corresponds to old StructTitle.
     subject = (
-        instance.subject or (message.title or "").strip() or "Pushikoo notification"
+        instance.subject or _first_heading(message.body) or "Pushikoo notification"
     )
-    email["Subject"] = " ".join(subject.splitlines())
+    email["Subject"] = subject
     email["Date"] = formatdate(localtime=True)
     email["Message-ID"] = make_msgid(
         domain=account.from_address.rpartition("@")[2] or None
@@ -78,49 +189,104 @@ async def build_email(
     if instance.cc:
         email["Cc"] = ", ".join(instance.cc)
     # Bcc is only passed to SMTP in the envelope.
-    body = format_message(message)
-    images, attachments, html_source = _references(body)
-    sources = {}
-    inline = {}
-    for uri in images:
-        public = ctx.public_url(uri)
-        if not instance.embed_images and public:
-            sources[uri] = public
-        else:
-            inline[uri] = "image-" + uri.rsplit("/", 1)[-1]
-            sources[uri] = "cid:" + inline[uri]
-    email.set_content(to_text(body))
-    html = to_html(html_source, resolve=sources.__getitem__)
-    email.add_alternative(
-        "<!doctype html><html><body>" + html + "</body></html>", subtype="html"
-    )
-    html_part = email.get_body(preferencelist=("html",))
 
-    # Download once per referenced file, even when used both ways. The SDK
-    # checks internal_url, session authorization, length and SHA-256.
-    for uri in dict.fromkeys([*inline, *attachments]):
-        mime = ctx.file(uri).mime.partition(";")[0].strip().lower()
-        maintype, _, subtype = mime.partition("/")
-        if not maintype or not subtype:
-            maintype, subtype = "application", "octet-stream"
+    tokens, images, attachment_links = _document(format_message(message))
+    related = []
+    replacements: list[tuple[list, int, list]] = []
+    for image in images:
+        if not image.uri.startswith("pushikoo://files/"):
+            # External HTTP(S) images are normally normalized by the host. If an
+            # invalid destination reaches us, preserve it as visible text.
+            try:
+                target = urlsplit(image.uri)
+                valid = target.scheme in ("http", "https") and target.hostname
+                _ = target.port
+            except ValueError:
+                valid = False
+            if not valid:
+                replacements.append(
+                    (image.children, image.index, _replacement(image.alt, None))
+                )
+            continue
+        public = None
+        try:
+            info = ctx.file(image.uri)
+            public = info.public_url
+            if not instance.embed_images and public:
+                image.token.attrs["src"] = public
+                image.token.meta["plain_source"] = public
+                continue
+            async with asyncio.timeout(account.timeout_seconds):
+                data = await ctx.download(image.uri)
+        except Exception:
+            # A failed image must remain visible, but must no longer be an image.
+            replacements.append(
+                (image.children, image.index, _replacement(image.alt, public))
+            )
+            continue
+
+        mime, maintype, subtype = _mime(info.mime)
+        cid = f"pushikoo-image-{len(related)}"
+        image.token.attrs["src"] = "cid:" + cid
+        related.append(
+            _RelatedImage(
+                data,
+                maintype,
+                subtype,
+                cid,
+                _filename(image.alt, image.uri, mime),
+            )
+        )
+
+    # Splice from the end so repeated images in one inline block retain their order.
+    for children, index, replacement in reversed(replacements):
+        children[index : index + 1] = replacement
+
+    attachments = []
+    for uri, (label, links) in attachment_links.items():
+        info = ctx.file(uri)
+        if info.public_url:
+            for token in links:
+                token.attrs["href"] = info.public_url
+            continue
         async with asyncio.timeout(account.timeout_seconds):
             data = await ctx.download(uri)
-        if uri in inline:
-            html_part.add_related(
+        key = uri.rsplit("/", 1)[-1]
+        for token in links:
+            token.attrs["href"] = "cid:attachment-" + key
+        mime, maintype, subtype = _mime(info.mime)
+        attachments.append(
+            _Attachment(
                 data,
-                maintype=maintype,
-                subtype=subtype,
-                cid=f"<{inline[uri]}>",
-                disposition="inline",
-                filename=_filename(images[uri], uri, mime),
+                maintype,
+                subtype,
+                f"attachment-{key}",
+                _filename(label, uri, mime),
             )
-        if uri in attachments:
-            key = uri.rsplit("/", 1)[-1]
-            email.add_attachment(
-                data,
-                maintype=maintype,
-                subtype=subtype,
-                cid=f"<attachment-{key}>",
-                filename=_filename(attachments[uri], uri, mime),
-            )
+        )
+
+    rendered = serialize(tokens)
+    email.set_content(_plain(tokens))
+    email.add_alternative(
+        "<!doctype html><html><body>" + to_html(rendered) + "</body></html>",
+        subtype="html",
+    )
+    html_part = email.get_body(preferencelist=("html",))
+    for image in related:
+        html_part.add_related(
+            image.data,
+            maintype=image.maintype,
+            subtype=image.subtype,
+            cid=f"<{image.cid}>",
+            disposition="inline",
+            filename=image.filename,
+        )
+    for attachment in attachments:
+        email.add_attachment(
+            attachment.data,
+            maintype=attachment.maintype,
+            subtype=attachment.subtype,
+            cid=f"<{attachment.cid}>",
+            filename=attachment.filename,
+        )
     return email

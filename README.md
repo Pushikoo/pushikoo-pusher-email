@@ -38,9 +38,11 @@
 }
 ```
 
-`to`、`cc`、`bcc` 至少填一位收件人。主题优先级为实例 `subject`、消息标题、固定的 `Pushikoo notification`。Bcc 只用于 SMTP 收件人信封，不加入邮件头。正文使用 SDK 默认消息头尾模板，生成 multipart/alternative 的纯文字与 HTML 两部分。
+`to`、`cc`、`bcc` 至少填一位收件人。主题行为与旧版一致：优先使用非空的实例 `subject`，否则使用正文中的首个 Markdown 标题（旧 `StructTitle` 的映射），再回退为 `Pushikoo notification`；消息元数据的 `title` 会随 SDK 默认模板进入正文，但不会自动成为邮件主题。Bcc 只用于 SMTP 收件人信封，不加入邮件头。正文使用 SDK 默认消息头尾模板，并按旧版规则生成 multipart/alternative：Struct 块对应的纯文字段落之间保留空行，普通链接输出“标题: 地址”，HTML 中正文换行渲染为 `<br>`。
 
-图片引用用 SDK 提供的 `context.files` 处理：`embed_images=true` 时用 `internal_url` 下载并以 CID 内嵌；关闭时优先用 `public_url`，没有公网地址则改为 CID 内嵌。Markdown 中的 `pushikoo://` 附件链接会由 `internal_url` 下载并作为 MIME 附件发送。SMTP 认证失败返回 `action_required`，请检查账号和授权码。连接失败、明确的 SMTP 临时拒绝可重试；超时、发送途中断开或仅部分收件人被接受时不自动重试，请先确认投递情况。
+图片默认从 `context.files[].internal_url` 读取，并按出现次数依次生成独立 CID 内嵌部分（相同图片重复出现也不合并）。`embed_images=false` 时使用收件人可访问的 `public_url`；没有公网地址时，为避免发送不可访问的 `pushikoo://` URI，回退为 CID 内嵌。图片地址无效或读取失败时，正文降级为 `[图片：说明]`；若有公网地址则保留为该文字指向公网地址的链接。普通文件链接有 `public_url` 时保持链接，没有时下载为 MIME 附件。
+
+SMTP 认证失败返回 `action_required`，请检查账号和授权码。连接失败、明确的 SMTP 临时拒绝可重试；超时或发送途中断开不自动重试，请先确认投递情况。与旧版 `smtplib.send_message` 一致，仅部分收件人被拒绝时，已接受的投递仍按成功处理；To/Cc/Bcc 的信封顺序保持不变，发送完成后尝试正常 `QUIT`。
 
 ## 镜像运行
 

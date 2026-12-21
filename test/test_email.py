@@ -11,6 +11,7 @@ import pytest
 from aiosmtpd.smtp import SMTP
 from jsonschema import Draft202012Validator
 from pushikoo_sdk import Author, Message
+from pushikoo_sdk.markdown import escape
 from pushikoo_sdk.testing import plugin_client
 
 from pushikoo_pusher_email import EmailPusher
@@ -76,6 +77,11 @@ def part(email, mime):
     return next(item for item in email.walk() if item.get_content_type() == mime)
 
 
+WARNING_SAMPLES = json.loads(
+    (Path(__file__).parent / "fixtures/warnings.json").read_text(encoding="utf-8")
+)
+
+
 def test_legacy_config_schema(context):
     manifest = EmailPusher().manifest()
     assert (manifest.name, manifest.role) == ("pushikoo-pusher-email", "pusher")
@@ -101,21 +107,22 @@ def test_legacy_config_schema(context):
 
 
 @pytest.mark.parametrize(
-    ("fixed", "title", "expected"),
+    ("fixed", "title", "body", "expected"),
     [
-        ("Fixed", "Alert", "Fixed"),
-        (None, " Alert ", "Alert"),
-        ("", None, "Pushikoo notification"),
-        (None, " ", "Pushikoo notification"),
-        (None, "Alert\r\nBcc: no", "Alert Bcc: no"),
+        ("Fixed", "Alert", "Body", "Fixed"),
+        (None, " Alert ", "Body", "Pushikoo notification"),
+        ("", None, "Body", "Pushikoo notification"),
+        (None, " ", "Body", "Pushikoo notification"),
+        (None, "Alert\r\nBcc: no", "Body", "Pushikoo notification"),
+        (None, "Metadata title", "## Body heading\n\nBody", "Body heading"),
     ],
 )
-async def test_template_subject_and_envelope(
-    client, mailbox, context, fixed, title, expected
+async def test_legacy_subject_and_envelope(
+    client, mailbox, context, fixed, title, body, expected
 ):
     context["instance_config"]["subject"] = fixed
     result = await client.call(
-        "/pusher/push", context=context, message=message(title=title)
+        "/pusher/push", context=context, message=message(body=body, title=title)
     )
     assert result.json() == {"result": "ok"}
     assert mailbox.recipients == [
@@ -129,11 +136,48 @@ async def test_template_subject_and_envelope(
     assert email.get_content_type() == "multipart/alternative"
     plain = part(email, "text/plain").get_content()
     html = part(email, "text/html").get_content()
-    for body in (plain, html):
-        assert "Alice · 12-21 12:00 +0000" in body
-        assert "原文：https://example.test/post" in body
-    assert "警告 A < B" in plain
-    assert "<strong>警告</strong> A &lt; B" in html
+    for rendered_body in (plain, html):
+        assert "Alice · 12-21 12:00 +0000" in rendered_body
+        assert "原文：https://example.test/post" in rendered_body
+    if body == "Body":
+        assert "Body" in plain
+        assert "<p>Body</p>" in html
+
+
+@pytest.mark.parametrize("sample", WARNING_SAMPLES, ids=lambda sample: sample["id"])
+async def test_warning_golden_samples(client, mailbox, context, sample):
+    warning = message(body=escape(sample["text"]), title="Node Failed").model_copy(
+        update={
+            "source_id": sample["id"],
+            "author": None,
+            "urls": [],
+        }
+    )
+    response = await client.call("/pusher/push", context=context, message=warning)
+
+    assert response.json() == {"result": "ok"}
+    (email,) = mailbox.messages
+    assert email["Subject"] == "Pushikoo notification"
+    plain = part(email, "text/plain").get_content().replace("\r\n", "\n")
+    html = part(email, "text/html").get_content()
+    assert sample["text"] in plain
+    assert html.count("<br />") == sample["text"].count("\n")
+    for line in sample["text"].splitlines():
+        escaped = (
+            line.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+        assert escaped in html
+
+
+async def test_multiline_fixed_subject_is_rejected(client, mailbox, context):
+    context["instance_config"]["subject"] = "Alert\r\nBcc: no"
+    response = await client.call("/pusher/push", context=context, message=message())
+
+    assert response.json()["code"] == "invalid_email"
+    assert not mailbox.messages
 
 
 @pytest.mark.parametrize(
@@ -172,12 +216,76 @@ async def test_files(client, mailbox, context, embed, public):
         assert not images
         assert html.count("https://cdn.example.test/image.png?exp=1&amp;sig=test") == 2
     else:
-        (inline,) = images
-        assert inline.get_content_disposition() == "inline"
-        assert inline["Content-ID"] == f"<image-{image}>"
-        assert inline.get_payload(decode=True) == b"image-bytes"
-        assert html.count(f"cid:image-{image}") == 2
+        assert len(images) == 2
+        for index, inline in enumerate(images):
+            assert inline.get_content_disposition() == "inline"
+            assert inline["Content-ID"] == f"<pushikoo-image-{index}>"
+            assert inline.get_payload(decode=True) == b"image-bytes"
+            assert html.count(f"cid:pushikoo-image-{index}") == 1
         assert "cdn.example.test" not in html
+
+
+async def test_plain_text_keeps_legacy_block_link_and_image_fallback(
+    client, mailbox, context
+):
+    image = client.host.add_file(b"image-bytes", "image/png")
+    context["files"] = {image: client.host.info(image) | {"width": 1, "height": 1}}
+    uri = f"pushikoo://files/{image}"
+    response = await client.call(
+        "/pusher/push",
+        context=context,
+        message=message(
+            f"First\n\n[Details](https://example.test/details)\n\n![]({uri})"
+        ),
+    )
+
+    assert response.json() == {"result": "ok"}
+    (email,) = mailbox.messages
+    plain = part(email, "text/plain").get_content().replace("\r\n", "\n")
+    assert f"First\n\nDetails: https://example.test/details\n\n{uri}" in plain
+
+
+@pytest.mark.parametrize("public", [False, True])
+async def test_image_download_failure_degrades(client, mailbox, context, public):
+    image = client.host.add_file(b"image-bytes", "image/png")
+    image_info = client.host.info(image) | {"width": 1, "height": 1}
+    if public:
+        image_info["public_url"] = "https://cdn.example.test/image.png"
+    context["files"] = {image: image_info}
+    del client.host.files[image]
+
+    response = await client.call(
+        "/pusher/push",
+        context=context,
+        message=message(f"Before\n\n![Chart](pushikoo://files/{image})\n\nAfter"),
+    )
+
+    assert response.json() == {"result": "ok"}
+    (email,) = mailbox.messages
+    plain = part(email, "text/plain").get_content()
+    html = part(email, "text/html").get_content()
+    assert "[图片：Chart]" in plain
+    assert not [item for item in email.walk() if item.get_content_type() == "image/png"]
+    if public:
+        assert '<a href="https://cdn.example.test/image.png">[图片：Chart]</a>' in html
+    else:
+        assert "<p>[图片：Chart]</p>" in html
+
+
+async def test_invalid_image_destination_degrades(client, mailbox, context):
+    response = await client.call(
+        "/pusher/push",
+        context=context,
+        message=message("Before\n\n![Secret](file:///private/image.png)\n\nAfter"),
+    )
+
+    assert response.json() == {"result": "ok"}
+    (email,) = mailbox.messages
+    plain = part(email, "text/plain").get_content()
+    html = part(email, "text/html").get_content()
+    assert "[图片：Secret]" in plain
+    assert "[图片：Secret]" in html
+    assert "file:" not in html
 
 
 async def test_missing_file_stops_before_smtp(client, mailbox, context):
@@ -242,7 +350,12 @@ async def test_smtp_failures(client, context, stage, failure, code, retryable):
     with patch("aiosmtplib.SMTP", autospec=True) as smtp:
         getattr(smtp.return_value, stage).side_effect = failure
         response = await client.call("/pusher/push", context=context, message=message())
-        smtp.return_value.close.assert_called_once()
+        if stage == "connect":
+            smtp.return_value.close.assert_called_once()
+            smtp.return_value.quit.assert_not_awaited()
+        else:
+            smtp.return_value.quit.assert_awaited_once()
+            smtp.return_value.close.assert_not_called()
         assert smtp.return_value.send_message.await_count == int(
             stage == "send_message"
         )
@@ -254,7 +367,7 @@ async def test_smtp_failures(client, context, stage, failure, code, retryable):
 
 
 @pytest.mark.parametrize("mode", ["ssl", "starttls"])
-async def test_tls_proxy_and_partial_delivery(client, context, mode):
+async def test_tls_proxy_and_partial_delivery_matches_smtplib(client, context, mode):
     context["config"]["accounts"]["ci"].update(security=mode)
     context["proxy"] = {"smtp": "socks5://localhost:1080"}
     with (
@@ -274,5 +387,5 @@ async def test_tls_proxy_and_partial_delivery(client, context, mode):
             smtp.call_args.kwargs["sock"] is factory.return_value.connect.return_value
         )
         smtp.return_value.send_message.assert_awaited_once()
-        assert response.json()["code"] == "smtp_partial_delivery"
-        assert response.json()["retryable"] is False
+        smtp.return_value.quit.assert_awaited_once()
+        assert response.json() == {"result": "ok"}

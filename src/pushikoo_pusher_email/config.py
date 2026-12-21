@@ -51,11 +51,11 @@ class InstanceConfig(BaseModel):
     bcc: list[str] = Field(default_factory=list, description="Blind-copy recipients")
     subject: str | None = Field(
         default=None,
-        description="Fixed subject; otherwise the title or Pushikoo notification is used",
+        description="Fixed subject; otherwise the first body heading or Pushikoo notification is used",
     )
     embed_images: bool = Field(
         default=True,
-        description="Embed images; when disabled prefer public URLs",
+        description="Embed images; when disabled use public URLs or fall back to embedding",
     )
 
     @model_validator(mode="after")
