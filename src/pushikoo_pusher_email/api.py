@@ -1,228 +1,126 @@
-import html
+import asyncio
 import mimetypes
-import smtplib
-import ssl
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
+from pathlib import PureWindowsPath
 
-from pushikoo_interface import (
-    AdapterFrameworkContext,
-    ImageBlob,
-    Struct,
-    StructImage,
-    StructText,
-    StructTitle,
-    StructURL,
+from pushikoo_sdk import Message
+from pushikoo_sdk.context import CallContext
+from pushikoo_sdk.markdown import (
+    format_message,
+    parser,
+    rewrite,
+    serialize,
+    to_html,
+    to_text,
 )
 
-from pushikoo_pusher_email.config import InstanceConfig, SecurityMode, SMTPAccount
+from .config import AdapterConfig, InstanceConfig, SMTPAccount
 
 
-@dataclass
-class InlineImage:
-    cid: str
-    data: bytes
-    content_type: str
-    filename: str
+def _filename(label: str, uri: str, mime: str) -> str:
+    # FileInfo has no original name. Use the decoded Markdown label, never a path.
+    name = PureWindowsPath(" ".join(label.split())).name
+    if not name or name in {".", ".."}:
+        name = uri.rsplit("/", 1)[-1]
+    if not PureWindowsPath(name).suffix:
+        name += mimetypes.guess_extension(mime) or ".bin"
+    return name
 
 
-@dataclass
-class RenderedEmail:
-    subject: str
-    plain: str
-    html: str
-    images: list[InlineImage] = field(default_factory=list)
+def _references(body: str) -> tuple[dict[str, str], dict[str, str], str]:
+    images = {}
+    attachments = {}
+    tokens = rewrite(parser().parse(body), None, False)
+    for block in tokens:
+        if block.type != "inline":
+            continue
+        children = block.children or []
+        for index, token in enumerate(children):
+            if token.type == "image":
+                images.setdefault(token.attrs["src"], token.content)
+            elif token.type == "link_open":
+                uri = token.attrs["href"]
+                if not uri.startswith("pushikoo://files/"):
+                    continue
+                # A link and an image can point to the same file. Resolve links
+                # separately so an attachment never becomes a signed image URL.
+                if uri not in attachments:
+                    label = []
+                    for item in children[index + 1 :]:
+                        if item.type == "link_close":
+                            break
+                        if item.type in ("text", "code_inline"):
+                            label.append(item.content)
+                    attachments[uri] = "".join(label)
+                token.attrs["href"] = "cid:attachment-" + uri.rsplit("/", 1)[-1]
+    return images, attachments, serialize(tokens) if attachments else body
 
 
-def _text_html(element: StructText) -> str:
-    text = html.escape(element.text).replace("\n", "<br>\n")
-    if element.bold:
-        text = f"<strong>{text}</strong>"
-    if element.italic:
-        text = f"<em>{text}</em>"
-    return text
-
-
-def _read_image(
-    source: str,
-    *,
-    timeout_seconds: float,
-    read_image: Callable[..., ImageBlob],
-) -> tuple[bytes, str, str]:
-    image = read_image(source, timeout=timeout_seconds)
-    content_type = (
-        image.content_type
-        or mimetypes.guess_type(image.filename)[0]
-        or "application/octet-stream"
+async def build_email(
+    ctx: CallContext[AdapterConfig, InstanceConfig],
+    message: Message,
+    account: SMTPAccount,
+) -> EmailMessage:
+    instance = ctx.instance_config
+    email = EmailMessage()
+    subject = (
+        instance.subject or (message.title or "").strip() or "Pushikoo notification"
     )
-    return image.data, content_type, image.filename
-
-
-def render_email(
-    content: Struct,
-    instance_config: InstanceConfig,
-    *,
-    timeout_seconds: float,
-    proxies: dict[str, str] | None = None,
-    read_image: Callable[..., ImageBlob] | None = None,
-) -> RenderedEmail:
-    if read_image is None:
-        context = AdapterFrameworkContext()
-        context.get_proxies = lambda: proxies or {}
-        read_image = context.read_image
-
-    subject = instance_config.subject
-    if not subject:
-        subject = next(
-            (
-                element.text.strip()
-                for element in content.content
-                if isinstance(element, StructTitle) and element.text.strip()
-            ),
-            "Pushikoo notification",
-        )
-
-    plain_parts: list[str] = []
-    html_parts: list[str] = []
-    images: list[InlineImage] = []
-
-    for element in content.content:
-        if isinstance(element, StructTitle):
-            heading = min(max(element.heading, 1), 6)
-            plain_parts.append(element.text + "\n")
-            html_parts.append(f"<h{heading}>{_text_html(element)}</h{heading}>")
-        elif isinstance(element, StructText):
-            plain_parts.append(element.text)
-            html_parts.append(f"<p>{_text_html(element)}</p>")
-        elif isinstance(element, StructURL):
-            title = str(element.title) or element.source
-            plain_parts.append(f"{title}: {element.source}")
-            html_parts.append(
-                f'<p><a href="{html.escape(element.source, quote=True)}">'
-                f"{_text_html(element.title)}</a></p>"
-            )
-        elif isinstance(element, StructImage):
-            plain_parts.append(element.alt or element.source)
-            if instance_config.embed_images:
-                data, content_type, filename = _read_image(
-                    element.source,
-                    timeout_seconds=timeout_seconds,
-                    read_image=read_image,
-                )
-                cid = f"pushikoo-image-{len(images)}"
-                images.append(
-                    InlineImage(
-                        cid=cid,
-                        data=data,
-                        content_type=content_type,
-                        filename=filename,
-                    )
-                )
-                image_source = f"cid:{cid}"
-            else:
-                image_source = element.source
-            html_parts.append(
-                f'<p><img src="{html.escape(image_source, quote=True)}" '
-                f'alt="{html.escape(element.alt, quote=True)}"></p>'
-            )
-
-    return RenderedEmail(
-        subject=subject,
-        plain="\n\n".join(part for part in plain_parts if part),
-        html="<!doctype html><html><body>" + "\n".join(html_parts) + "</body></html>",
-        images=images,
+    email["Subject"] = " ".join(subject.splitlines())
+    email["Date"] = formatdate(localtime=True)
+    email["Message-ID"] = make_msgid(
+        domain=account.from_address.rpartition("@")[2] or None
     )
+    email["From"] = formataddr((account.from_name, account.from_address))
+    if instance.to:
+        email["To"] = ", ".join(instance.to)
+    if instance.cc:
+        email["Cc"] = ", ".join(instance.cc)
+    # Bcc is only passed to SMTP in the envelope.
+    body = format_message(message)
+    images, attachments, html_source = _references(body)
+    sources = {}
+    inline = {}
+    for uri in images:
+        public = ctx.public_url(uri)
+        if not instance.embed_images and public:
+            sources[uri] = public
+        else:
+            inline[uri] = "image-" + uri.rsplit("/", 1)[-1]
+            sources[uri] = "cid:" + inline[uri]
+    email.set_content(to_text(body))
+    html = to_html(html_source, resolve=sources.__getitem__)
+    email.add_alternative(
+        "<!doctype html><html><body>" + html + "</body></html>", subtype="html"
+    )
+    html_part = email.get_body(preferencelist=("html",))
 
-
-class EmailClient:
-    def __init__(
-        self,
-        account: SMTPAccount,
-        proxies: dict[str, str] | None = None,
-        read_image: Callable[..., ImageBlob] | None = None,
-    ):
-        self.account = account
-        self.proxies = proxies
-        self.read_image = read_image
-
-    def _create_message(
-        self, rendered: RenderedEmail, instance_config: InstanceConfig
-    ) -> EmailMessage:
-        message = EmailMessage()
-        message["Subject"] = rendered.subject
-        message["Date"] = formatdate(localtime=True)
-        message["Message-ID"] = make_msgid(
-            domain=self.account.from_address.rpartition("@")[2] or None
-        )
-        message["From"] = formataddr(
-            (self.account.from_name, self.account.from_address)
-        )
-        if instance_config.to:
-            message["To"] = ", ".join(instance_config.to)
-        if instance_config.cc:
-            message["Cc"] = ", ".join(instance_config.cc)
-
-        message.set_content(rendered.plain)
-        message.add_alternative(rendered.html, subtype="html")
-        html_part = message.get_payload()[-1]
-        for image in rendered.images:
-            maintype, _, subtype = image.content_type.partition("/")
-            if not subtype:
-                maintype, subtype = "application", "octet-stream"
+    # Download once per referenced file, even when used both ways. The SDK
+    # checks internal_url, session authorization, length and SHA-256.
+    for uri in dict.fromkeys([*inline, *attachments]):
+        mime = ctx.file(uri).mime.partition(";")[0].strip().lower()
+        maintype, _, subtype = mime.partition("/")
+        if not maintype or not subtype:
+            maintype, subtype = "application", "octet-stream"
+        async with asyncio.timeout(account.timeout_seconds):
+            data = await ctx.download(uri)
+        if uri in inline:
             html_part.add_related(
-                image.data,
+                data,
                 maintype=maintype,
                 subtype=subtype,
-                cid=f"<{image.cid}>",
-                filename=image.filename,
+                cid=f"<{inline[uri]}>",
+                disposition="inline",
+                filename=_filename(images[uri], uri, mime),
             )
-        return message
-
-    def send(self, content: Struct, instance_config: InstanceConfig) -> None:
-        rendered = render_email(
-            content,
-            instance_config,
-            timeout_seconds=self.account.timeout_seconds,
-            proxies=self.proxies,
-            read_image=self.read_image,
-        )
-        message = self._create_message(rendered, instance_config)
-        recipients = instance_config.to + instance_config.cc + instance_config.bcc
-        context = ssl.create_default_context()
-
-        if self.account.security == SecurityMode.SSL:
-            client = smtplib.SMTP_SSL(
-                self.account.host,
-                self.account.port,
-                timeout=self.account.timeout_seconds,
-                context=context,
+        if uri in attachments:
+            key = uri.rsplit("/", 1)[-1]
+            email.add_attachment(
+                data,
+                maintype=maintype,
+                subtype=subtype,
+                cid=f"<attachment-{key}>",
+                filename=_filename(attachments[uri], uri, mime),
             )
-        else:
-            client = smtplib.SMTP(
-                self.account.host,
-                self.account.port,
-                timeout=self.account.timeout_seconds,
-            )
-
-        try:
-            client.ehlo()
-            if self.account.security == SecurityMode.STARTTLS:
-                client.starttls(context=context)
-                client.ehlo()
-            if self.account.username:
-                client.login(self.account.username, self.account.password)
-            client.send_message(
-                message,
-                from_addr=self.account.from_address,
-                to_addrs=recipients,
-            )
-        finally:
-            try:
-                client.quit()
-            except (OSError, smtplib.SMTPException):
-                try:
-                    client.close()
-                except OSError:
-                    pass
+    return email

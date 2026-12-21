@@ -1,7 +1,9 @@
 from enum import Enum
+from typing import Annotated
 
 from pydantic import BaseModel, Field, model_validator
-from pushikoo_interface import PusherConfig, PusherInstanceConfig
+
+Credential = Annotated[str, Field(json_schema_extra={"writeOnly": True})]
 
 
 class SecurityMode(str, Enum):
@@ -14,10 +16,10 @@ class SMTPAccount(BaseModel):
     host: str = Field(default="smtp.example.com", description="SMTP server hostname")
     port: int = Field(default=465, ge=1, le=65535, description="SMTP server port")
     username: str = Field(default="", description="SMTP login username")
-    password: str = Field(
+    password: Credential = Field(
         default="",
+        repr=False,
         description="SMTP login password or application password",
-        json_schema_extra={"format": "password"},
     )
     from_address: str = Field(
         default="pushikoo@example.com", description="Envelope and From email address"
@@ -29,18 +31,17 @@ class SMTPAccount(BaseModel):
         default=SecurityMode.SSL, description="SMTP transport security"
     )
     timeout_seconds: float = Field(
-        default=30, ge=1, description="SMTP and remote image timeout in seconds"
+        default=30, ge=1, description="SMTP connection, transfer, and image timeout"
     )
 
 
-class AdapterConfig(PusherConfig):
+class AdapterConfig(BaseModel):
     accounts: dict[str, SMTPAccount] = Field(
-        default_factory=lambda: {"default": SMTPAccount()},
-        description="SMTP accounts",
+        default_factory=lambda: {"default": SMTPAccount()}, description="SMTP accounts"
     )
 
 
-class InstanceConfig(PusherInstanceConfig):
+class InstanceConfig(BaseModel):
     account: str = Field(default="default", description="SMTP account to use")
     to: list[str] = Field(
         default_factory=lambda: ["recipient@example.com"],
@@ -50,11 +51,11 @@ class InstanceConfig(PusherInstanceConfig):
     bcc: list[str] = Field(default_factory=list, description="Blind-copy recipients")
     subject: str | None = Field(
         default=None,
-        description="Fixed subject; the first content title is used when empty",
+        description="Fixed subject; otherwise the title or Pushikoo notification is used",
     )
     embed_images: bool = Field(
         default=True,
-        description="Download local or remote images and embed them in the HTML email",
+        description="Embed images; when disabled prefer public URLs",
     )
 
     @model_validator(mode="after")

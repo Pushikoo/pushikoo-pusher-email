@@ -1,0 +1,24 @@
+{
+  "config": {
+    "accounts": {
+      "ci": {
+        "host": "mock-smtp",
+        "port": 1025,
+        "username": "",
+        "password": "",
+        "from_address": "pushikoo@example.test",
+        "from_name": "Pushikoo CI",
+        "security": "none",
+        "timeout_seconds": 5
+      }
+    }
+  },
+  "instance_config": {
+    "account": "ci",
+    "to": ["recipient@example.test"],
+    "cc": [],
+    "bcc": [],
+    "subject": null,
+    "embed_images": true
+  }
+}

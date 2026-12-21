@@ -1,0 +1,16 @@
+services:
+  mock-smtp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 1025), timeout=2); s.close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+networks:
+  default:
+    name: pushikoo-test
+    external: true

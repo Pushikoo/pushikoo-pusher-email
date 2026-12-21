@@ -1,15 +1,44 @@
-from loguru import logger
-from pushikoo_interface import Pusher, Struct
+import asyncio
+from datetime import UTC, datetime
+from importlib.metadata import version
 
-from pushikoo_pusher_email.api import EmailClient
-from pushikoo_pusher_email.config import AdapterConfig, InstanceConfig
+from pushikoo_sdk import Message, PluginError, Pusher, create_app
+from pushikoo_sdk.context import CallContext
+
+from .api import build_email
+from .config import AdapterConfig, InstanceConfig
+from .smtp import deliver
 
 
-class EmailPusher(Pusher[AdapterConfig, InstanceConfig]):
-    def __init__(self) -> None:
-        logger.debug(f"{self.adapter_name}.{self.identifier} initialized")
+class EmailPusher(Pusher):
+    name = "pushikoo-pusher-email"
+    version = version(name)
+    config_model = AdapterConfig
+    instance_config_model = InstanceConfig
+    default_timeout_seconds = 120
 
-    def push(self, content: Struct) -> None:
-        account = self.config.accounts[self.instance_config.account]
-        client = EmailClient(account, read_image=self.ctx.read_image)
-        client.send(content, self.instance_config)
+    async def push(
+        self, ctx: CallContext[AdapterConfig, InstanceConfig], message: Message
+    ) -> None:
+        account = ctx.config.accounts.get(ctx.instance_config.account)
+        if account is None:
+            raise PluginError(
+                "unknown_account", "Configured SMTP account was not found"
+            )
+        try:
+            async with asyncio.timeout(
+                (ctx.deadline - datetime.now(UTC)).total_seconds()
+            ):
+                email = await build_email(ctx, message, account)
+                await deliver(ctx, account, email)
+        except TimeoutError:
+            raise PluginError(
+                "push_timeout", "Email push timed out; check delivery before resending"
+            ) from None
+        except ValueError:
+            raise PluginError(
+                "invalid_email", "Invalid mail headers or Markdown destination"
+            ) from None
+
+
+app = create_app(EmailPusher())
