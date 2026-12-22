@@ -3,6 +3,7 @@ import json
 from datetime import UTC, datetime
 from email import policy
 from email.parser import BytesParser
+from html import unescape
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -171,6 +172,76 @@ async def test_warning_golden_samples(client, mailbox, context, sample):
             .replace('"', "&quot;")
         )
         assert escaped in html
+
+
+@pytest.mark.parametrize(
+    ("value", "html_fragment"),
+    [
+        (
+            "正文\n运营组\n2026年12月21日\n",
+            "<p>正文<br />\n运营组<br />\n2026年12月21日<br />\n</p>",
+        ),
+        (
+            "正文\n\n\n",
+            "<p>正文<br />\n<br />\n<br />\n</p>",
+        ),
+        ("\n", "<p><br />\n</p>"),
+    ],
+    ids=("one-trailing-newline", "multiple-trailing-newlines", "only-newline"),
+)
+async def test_literal_line_endings_do_not_leak_entities(
+    client, mailbox, context, value, html_fragment
+):
+    response = await client.call(
+        "/pusher/push",
+        context=context,
+        message=message(body=escape(value)),
+    )
+
+    assert response.json() == {"result": "ok"}
+    (email,) = mailbox.messages
+    plain = part(email, "text/plain").get_content().replace("\r\n", "\n")
+    html = part(email, "text/html").get_content().replace("\r\n", "\n")
+    assert plain == (f"Alert\n\n{value}\n\nAlice · 20:00\nhttps://example.test/post\n")
+    assert html_fragment in html
+    for rendered in (plain, html):
+        assert "&#10;" not in rendered
+        assert "&amp;#" not in rendered
+
+
+async def test_line_breaks_adjacent_to_image_do_not_leak_entities(
+    client, mailbox, context
+):
+    uri = "https://cdn.example.test/chart.png"
+    body = escape("before\n") + f"![Chart]({uri})" + escape("\nafter")
+    response = await client.call(
+        "/pusher/push", context=context, message=message(body=body)
+    )
+
+    assert response.json() == {"result": "ok"}
+    (email,) = mailbox.messages
+    plain = part(email, "text/plain").get_content().replace("\r\n", "\n")
+    html = part(email, "text/html").get_content().replace("\r\n", "\n")
+    assert "before\nChart\nafter" in plain
+    assert f'before<br />\n<img src="{uri}" alt="Chart" /><br />\nafter' in html
+    for rendered in (plain, html):
+        assert "&#10;" not in rendered
+        assert "&amp;#" not in rendered
+
+
+async def test_literal_line_entity_text_remains_visible(client, mailbox, context):
+    literal = "用户原文 &#10; 保留"
+    response = await client.call(
+        "/pusher/push", context=context, message=message(body=escape(literal))
+    )
+
+    assert response.json() == {"result": "ok"}
+    (email,) = mailbox.messages
+    plain = part(email, "text/plain").get_content()
+    html = part(email, "text/html").get_content()
+    assert literal in plain
+    assert literal in unescape(html)
+    assert "用户原文 &amp;#10; 保留" in html
 
 
 async def test_multiline_fixed_subject_is_rejected(client, mailbox, context):

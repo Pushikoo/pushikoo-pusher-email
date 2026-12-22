@@ -14,9 +14,8 @@ from pushikoo_sdk.markdown import (
     format_message,
     parser,
     rewrite,
-    serialize,
-    to_html,
     to_text,
+    walk,
 )
 
 from .config import AdapterConfig, InstanceConfig, SMTPAccount
@@ -172,6 +171,25 @@ def _plain(tokens: list) -> str:
     return "\n\n".join(part for part in parts if part)
 
 
+def _html(tokens: list) -> str:
+    """Render inspected tokens after applying the same URL policy as SDK to_html."""
+    md = parser()
+    for token in walk(tokens):
+        if token.type not in ("image", "link_open"):
+            continue
+        attribute = "src" if token.type == "image" else "href"
+        uri = token.attrs[attribute]
+        if urlsplit(uri).scheme not in (
+            "http",
+            "https",
+            "pushikoo",
+            "cid",
+            "mailto",
+        ) or not md.validateLink(uri):
+            raise ValueError("Unsafe rendering destination")
+    return md.renderer.render(tokens, md.options, {})
+
+
 def _mime(value: str) -> tuple[str, str, str]:
     mime = value.partition(";")[0].strip().lower()
     maintype, _, subtype = mime.partition("/")
@@ -281,10 +299,9 @@ async def build_email(
             )
         )
 
-    rendered = serialize(tokens)
     email.set_content(_plain(tokens))
     email.add_alternative(
-        "<!doctype html><html><body>" + to_html(rendered) + "</body></html>",
+        "<!doctype html><html><body>" + _html(tokens) + "</body></html>",
         subtype="html",
     )
     html_part = email.get_body(preferencelist=("html",))
