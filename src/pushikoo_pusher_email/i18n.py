@@ -182,8 +182,8 @@ DATA = {
         "en": {
             "title": "Account",
             "description": "Enter the alias from the plugin-level account list; "
-            "defaults to `default`. A missing alias fails the "
-            "push.",
+            "defaults to `default`. Pushes fail if the alias does "
+            "not exist.",
         },
         "ja": {
             "title": "アカウント",
