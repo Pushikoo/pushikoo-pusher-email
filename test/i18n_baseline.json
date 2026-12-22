@@ -1,0 +1,137 @@
+{
+  "instance": {
+    "properties": {
+      "account": {
+        "default": "default",
+        "description": "SMTP account to use",
+        "title": "Account",
+        "type": "string"
+      },
+      "bcc": {
+        "description": "Blind-copy recipients",
+        "items": {
+          "type": "string"
+        },
+        "title": "Bcc",
+        "type": "array"
+      },
+      "cc": {
+        "description": "Carbon-copy recipients",
+        "items": {
+          "type": "string"
+        },
+        "title": "Cc",
+        "type": "array"
+      },
+      "embed_images": {
+        "default": true,
+        "description": "Embed images; when disabled use public URLs or fall back to embedding",
+        "title": "Embed Images",
+        "type": "boolean"
+      },
+      "subject": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Fixed subject; otherwise the first body heading or Pushikoo notification is used",
+        "title": "Subject"
+      },
+      "to": {
+        "description": "Primary recipients",
+        "items": {
+          "type": "string"
+        },
+        "title": "To",
+        "type": "array"
+      }
+    },
+    "title": "InstanceConfig",
+    "type": "object"
+  },
+  "plugin": {
+    "$defs": {
+      "SMTPAccount": {
+        "properties": {
+          "from_address": {
+            "default": "pushikoo@example.com",
+            "description": "Envelope and From email address",
+            "title": "From Address",
+            "type": "string"
+          },
+          "from_name": {
+            "default": "Pushikoo",
+            "description": "Display name in From header",
+            "title": "From Name",
+            "type": "string"
+          },
+          "host": {
+            "default": "smtp.example.com",
+            "description": "SMTP server hostname",
+            "title": "Host",
+            "type": "string"
+          },
+          "password": {
+            "description": "SMTP login password or application password",
+            "title": "Password",
+            "type": "string",
+            "writeOnly": true
+          },
+          "port": {
+            "default": 465,
+            "description": "SMTP server port",
+            "maximum": 65535,
+            "minimum": 1,
+            "title": "Port",
+            "type": "integer"
+          },
+          "security": {
+            "$ref": "#/$defs/SecurityMode",
+            "description": "SMTP transport security"
+          },
+          "timeout_seconds": {
+            "default": 30,
+            "description": "SMTP connection, transfer, and image timeout",
+            "minimum": 1,
+            "title": "Timeout Seconds",
+            "type": "number"
+          },
+          "username": {
+            "default": "",
+            "description": "SMTP login username",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "title": "SMTPAccount",
+        "type": "object"
+      },
+      "SecurityMode": {
+        "enum": [
+          "ssl",
+          "starttls",
+          "none"
+        ],
+        "title": "SecurityMode",
+        "type": "string"
+      }
+    },
+    "properties": {
+      "accounts": {
+        "additionalProperties": {
+          "$ref": "#/$defs/SMTPAccount"
+        },
+        "description": "SMTP accounts",
+        "title": "Accounts",
+        "type": "object"
+      }
+    },
+    "title": "AdapterConfig",
+    "type": "object"
+  }
+}
