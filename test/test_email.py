@@ -55,6 +55,7 @@ async def client():
 def context(mailbox):
     fixture = json.loads((Path(__file__).parent / "mock/fixture.json").read_text())
     fixture["instance_id"] = "emergency"
+    fixture["timezone"] = "Asia/Shanghai"
     fixture["config"]["accounts"]["ci"].update(host="127.0.0.1", port=mailbox.port)
     fixture["instance_config"].update(
         cc=["cc@example.test"], bcc=["hidden@example.test"]
@@ -137,8 +138,8 @@ async def test_legacy_subject_and_envelope(
     plain = part(email, "text/plain").get_content()
     html = part(email, "text/html").get_content()
     for rendered_body in (plain, html):
-        assert "Alice · 12-21 12:00 +0000" in rendered_body
-        assert "原文：https://example.test/post" in rendered_body
+        assert "Alice · 20:00" in rendered_body
+        assert "https://example.test/post" in rendered_body
     if body == "Body":
         assert "Body" in plain
         assert "<p>Body</p>" in html

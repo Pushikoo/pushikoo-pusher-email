@@ -6,6 +6,7 @@ from email.utils import formataddr, formatdate, make_msgid
 from pathlib import PureWindowsPath
 from urllib.parse import urlsplit
 
+from markdown_it.token import Token
 from pushikoo_sdk import Message
 from pushikoo_sdk.context import CallContext
 from pushikoo_sdk.markdown import (
@@ -85,15 +86,28 @@ def _document(body: str):
     for block in tokens:
         if block.type != "inline":
             continue
-        children = block.children or []
+        children = []
+        for token in block.children or []:
+            if token.type == "text":
+                lines = token.content.split("\n")
+                for index, line in enumerate(lines):
+                    if line:
+                        text = Token("text", "", 0, content=line)
+                        text.meta["literal"] = True
+                        children.append(text)
+                    if index < len(lines) - 1:
+                        children.append(Token("hardbreak", "br", 0))
+            else:
+                if token.type == "softbreak":
+                    # StructText rendered every embedded newline as <br>.
+                    token.type = "hardbreak"
+                children.append(token)
+        block.children = children
         for index, token in enumerate(children):
             if token.type == "text":
                 # The SDK parser has already decoded entities such as leading
                 # &#32;. Mark text literal so serialization cannot trim it.
                 token.meta["literal"] = True
-            elif token.type == "softbreak":
-                # StructText rendered every embedded newline as <br> in the old plugin.
-                token.type = "hardbreak"
             elif token.type == "image":
                 token.meta["plain_source"] = token.attrs["src"]
                 images.append(
@@ -190,7 +204,9 @@ async def build_email(
         email["Cc"] = ", ".join(instance.cc)
     # Bcc is only passed to SMTP in the envelope.
 
-    tokens, images, attachment_links = _document(format_message(message))
+    tokens, images, attachment_links = _document(
+        format_message(message, timezone=ctx.timezone)
+    )
     related = []
     replacements: list[tuple[list, int, list]] = []
     for image in images:
