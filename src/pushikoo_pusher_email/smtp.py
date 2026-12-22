@@ -94,14 +94,14 @@ async def deliver(
             retryable=400 <= exc.code < 500,
         ) from None
     except (OSError, ProxyError) as exc:
-        if isinstance(exc, ssl.SSLError) or isinstance(exc.__cause__, ssl.SSLError):
-            raise PluginError(
-                "smtp_tls_failed", "SMTP TLS verification or handshake failed"
-            ) from None
         if sending:
             raise PluginError(
                 "push_uncertain",
                 "SMTP disconnected; check delivery before resending",
+            ) from None
+        if isinstance(exc, ssl.SSLError) or isinstance(exc.__cause__, ssl.SSLError):
+            raise PluginError(
+                "smtp_tls_failed", "SMTP TLS verification or handshake failed"
             ) from None
         raise PluginError(
             "smtp_connection_failed", "Could not connect to SMTP server", retryable=True

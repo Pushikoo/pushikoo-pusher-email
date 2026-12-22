@@ -33,7 +33,7 @@ class EmailPusher(Pusher):
         except TimeoutError:
             raise PluginError(
                 "push_timeout",
-                "Email push timed out; check delivery before resending",
+                "Email push timed out before sending; nothing was sent",
                 retryable=True,
             ) from None
         except ValueError:

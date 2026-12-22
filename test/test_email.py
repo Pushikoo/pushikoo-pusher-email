@@ -1,5 +1,6 @@
 import asyncio
 import json
+import ssl
 from datetime import UTC, datetime
 from email import policy
 from email.parser import BytesParser
@@ -559,3 +560,48 @@ async def test_tls_proxy_and_partial_delivery_matches_smtplib(client, context, m
         smtp.return_value.send_message.assert_awaited_once()
         smtp.return_value.quit.assert_awaited_once()
         assert response.json() == {"result": "ok"}
+
+
+def _with_cause(exc, cause):
+    exc.__cause__ = cause
+    return exc
+
+
+@pytest.mark.parametrize(
+    ("stage", "make_failure", "code"),
+    [
+        ("connect", lambda: ssl.SSLError("handshake failed"), "smtp_tls_failed"),
+        (
+            "connect",
+            lambda: _with_cause(OSError("proxy connect"), ssl.SSLError("handshake")),
+            "smtp_tls_failed",
+        ),
+        ("send_message", lambda: ssl.SSLError("connection reset"), "push_uncertain"),
+        (
+            "send_message",
+            lambda: _with_cause(OSError("connection reset"), ssl.SSLError("reset")),
+            "push_uncertain",
+        ),
+    ],
+)
+async def test_tls_error_stage_classification(
+    client, context, stage, make_failure, code
+):
+    with patch("aiosmtplib.SMTP", autospec=True) as smtp:
+        getattr(smtp.return_value, stage).side_effect = make_failure()
+        response = await client.call("/pusher/push", context=context, message=message())
+    error = response.json()
+    assert error["code"] == code
+    assert error["retryable"] is False
+
+
+async def test_build_timeout_reports_not_sent(client, context):
+    async def slow(*_args, **_kwargs):
+        raise TimeoutError
+
+    with patch("pushikoo_pusher_email.main.build_email", side_effect=slow):
+        response = await client.call("/pusher/push", context=context, message=message())
+    error = response.json()
+    assert error["code"] == "push_timeout"
+    assert error["retryable"] is True
+    assert "nothing was sent" in error["message"]
