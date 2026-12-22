@@ -1,4 +1,4 @@
-"""Accept only the isolated P1 sample; never relay mail."""
+"""Accept only the conformance checker's sample; never relay mail."""
 
 from email import policy
 from email.parser import BytesParser
