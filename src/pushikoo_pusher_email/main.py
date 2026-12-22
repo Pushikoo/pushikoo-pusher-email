@@ -30,10 +30,25 @@ class EmailPusher(Pusher):
                 (ctx.deadline - datetime.now(UTC)).total_seconds()
             ):
                 email = await build_email(ctx, message, account)
+        except TimeoutError:
+            raise PluginError(
+                "push_timeout",
+                "Email push timed out; check delivery before resending",
+                retryable=True,
+            ) from None
+        except ValueError:
+            raise PluginError(
+                "invalid_email", "Invalid mail headers or Markdown destination"
+            ) from None
+        try:
+            async with asyncio.timeout(
+                (ctx.deadline - datetime.now(UTC)).total_seconds()
+            ):
                 await deliver(ctx, account, email)
         except TimeoutError:
             raise PluginError(
-                "push_timeout", "Email push timed out; check delivery before resending"
+                "push_uncertain",
+                "Email push timed out; check delivery before resending",
             ) from None
         except ValueError:
             raise PluginError(

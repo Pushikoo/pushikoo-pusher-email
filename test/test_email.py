@@ -179,13 +179,18 @@ async def test_warning_golden_samples(client, mailbox, context, sample):
     [
         (
             "正文\n运营组\n2026年12月21日\n",
-            "<p>正文<br />\n运营组<br />\n2026年12月21日<br />\n</p>",
+            "<p>正文<br />\n运营组<br />\n2026年12月21日<br />\n<br />\n"
+            "Alice · 20:00<br />\nhttps://example.test/post</p>",
         ),
         (
             "正文\n\n\n",
-            "<p>正文<br />\n<br />\n<br />\n</p>",
+            "<p>正文<br />\n<br />\n<br />\n<br />\n"
+            "Alice · 20:00<br />\nhttps://example.test/post</p>",
         ),
-        ("\n", "<p><br />\n</p>"),
+        (
+            "\n",
+            "<p><br />\n<br />\nAlice · 20:00<br />\nhttps://example.test/post</p>",
+        ),
     ],
     ids=("one-trailing-newline", "multiple-trailing-newlines", "only-newline"),
 )
@@ -202,7 +207,7 @@ async def test_literal_line_endings_do_not_leak_entities(
     (email,) = mailbox.messages
     plain = part(email, "text/plain").get_content().replace("\r\n", "\n")
     html = part(email, "text/html").get_content().replace("\r\n", "\n")
-    assert plain == (f"Alert\n\n{value}\n\nAlice · 20:00\nhttps://example.test/post\n")
+    assert plain == (f"Alert\n\n{value}\nAlice · 20:00\nhttps://example.test/post\n")
     assert html_fragment in html
     for rendered in (plain, html):
         assert "&#10;" not in rendered
@@ -375,7 +380,7 @@ async def test_smtp_timeout_after_data_not_retried(client, mailbox, context):
     mailbox.stall = True
     context["config"]["accounts"]["ci"]["timeout_seconds"] = 1
     result = await client.call("/pusher/push", context=context, message=message())
-    assert result.json()["code"] == "push_timeout"
+    assert result.json()["code"] == "push_uncertain"
     assert result.json()["retryable"] is False
     assert len(mailbox.messages) == 1
 
@@ -392,14 +397,14 @@ async def test_smtp_timeout_after_data_not_retried(client, mailbox, context):
         (
             "connect",
             aiosmtplib.SMTPConnectTimeoutError("timeout"),
-            "push_timeout",
-            False,
+            "smtp_connection_failed",
+            True,
         ),
         (
             "login",
             aiosmtplib.SMTPAuthenticationError(535, "dummy"),
             "action_required",
-            False,
+            True,
         ),
         (
             "send_message",
@@ -411,7 +416,7 @@ async def test_smtp_timeout_after_data_not_retried(client, mailbox, context):
         (
             "send_message",
             aiosmtplib.SMTPServerDisconnected("lost"),
-            "smtp_delivery_uncertain",
+            "push_uncertain",
             False,
         ),
     ],
@@ -436,6 +441,99 @@ async def test_smtp_failures(client, context, stage, failure, code, retryable):
     assert "dummy" not in response.text
     if stage == "login":
         assert error["action_url"] == context["public_ui_url"]
+
+
+async def _raw_smtp(handler):
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
+async def _smtp_dialogue(reader, writer, *, data_reply=None, close_after_data=False):
+    try:
+        writer.write(b"220 local ESMTP\r\n")
+        await writer.drain()
+        while line := await reader.readline():
+            upper = line.upper()
+            if upper.startswith((b"EHLO", b"HELO")):
+                writer.write(b"250-local\r\n250 OK\r\n")
+                await writer.drain()
+            elif upper.startswith((b"MAIL FROM", b"RCPT TO")):
+                writer.write(b"250 OK\r\n")
+                await writer.drain()
+            elif upper.startswith(b"DATA"):
+                writer.write(b"354 Start\r\n")
+                await writer.drain()
+                while True:
+                    data_line = await reader.readline()
+                    if data_line in (b".\r\n", b"") or not data_line:
+                        break
+                if close_after_data:
+                    return
+                writer.write(data_reply)
+                await writer.drain()
+            elif upper.startswith(b"QUIT"):
+                writer.write(b"221 Bye\r\n")
+                await writer.drain()
+                return
+            else:
+                writer.write(b"250 OK\r\n")
+                await writer.drain()
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+
+async def test_real_connection_failure_and_mid_data_disconnect(
+    client, mailbox, context
+):
+    unused = __import__("socket").socket()
+    unused.bind(("127.0.0.1", 0))
+    refused_port = unused.getsockname()[1]
+    unused.close()
+    context["config"]["accounts"]["ci"].update(
+        host="127.0.0.1", port=refused_port, timeout_seconds=1
+    )
+    response = await client.call("/pusher/push", context=context, message=message())
+    assert response.json()["code"] == "smtp_connection_failed"
+    assert response.json()["retryable"] is True
+    assert not mailbox.messages
+
+    async def handler(reader, writer):
+        await _smtp_dialogue(reader, writer, close_after_data=True)
+
+    server, port = await _raw_smtp(handler)
+    try:
+        context["config"]["accounts"]["ci"].update(host="127.0.0.1", port=port)
+        response = await client.call("/pusher/push", context=context, message=message())
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert response.json()["code"] == "push_uncertain"
+    assert response.json()["retryable"] is False
+
+
+@pytest.mark.parametrize(
+    ("reply", "retryable"),
+    [(b"451 Try later\r\n", True), (b"550 Rejected\r\n", False)],
+)
+async def test_real_smtp_data_response_classification(
+    client, context, reply, retryable
+):
+    async def handler(reader, writer):
+        await _smtp_dialogue(reader, writer, data_reply=reply)
+
+    server, port = await _raw_smtp(handler)
+    try:
+        context["config"]["accounts"]["ci"].update(host="127.0.0.1", port=port)
+        response = await client.call("/pusher/push", context=context, message=message())
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert response.json()["code"] == "smtp_rejected"
+    assert response.json()["retryable"] is retryable
 
 
 @pytest.mark.parametrize("mode", ["ssl", "starttls"])

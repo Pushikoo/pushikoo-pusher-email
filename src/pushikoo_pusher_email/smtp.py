@@ -68,7 +68,14 @@ async def deliver(
             sending = False
     except TimeoutError:
         # Includes aiosmtplib.SMTPTimeoutError and ProxyTimeoutError.
-        raise
+        if sending:
+            raise PluginError(
+                "push_uncertain",
+                "Email push timed out; check delivery before resending",
+            ) from None
+        raise PluginError(
+            "smtp_connection_failed", "Could not connect to SMTP server", retryable=True
+        ) from None
     except aiosmtplib.SMTPAuthenticationError:
         raise ActionRequired(
             "SMTP authentication failed; check the account credentials",
@@ -93,7 +100,7 @@ async def deliver(
             ) from None
         if sending:
             raise PluginError(
-                "smtp_delivery_uncertain",
+                "push_uncertain",
                 "SMTP disconnected; check delivery before resending",
             ) from None
         raise PluginError(
