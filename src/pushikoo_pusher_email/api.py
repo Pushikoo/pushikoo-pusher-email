@@ -1,22 +1,16 @@
 import asyncio
 import mimetypes
+import re
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import PureWindowsPath
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
-from markdown_it.token import Token
 from pushikoo_sdk import Message
 from pushikoo_sdk.context import CallContext
-from pushikoo_sdk.markdown import (
-    escape,
-    format_message,
-    parser,
-    rewrite,
-    to_text,
-    walk,
-)
+from pushikoo_sdk.markdown import escape, parser, to_text, walk
 
 from .config import AdapterConfig, InstanceConfig, SMTPAccount
 
@@ -59,7 +53,7 @@ def _filename(label: str, uri: str, mime: str) -> str:
 
 
 def _first_heading(source: str) -> str | None:
-    tokens = rewrite(parser().parse(source), None, False)
+    tokens = parser().parse(source)
     for index, token in enumerate(tokens[:-1]):
         if token.type != "heading_open" or tokens[index + 1].type != "inline":
             continue
@@ -74,40 +68,20 @@ def _replacement(label: str, uri: str | None) -> list:
     source = escape(text)
     if uri:
         source = f"[{source}]({escape(uri)})"
-    tokens = rewrite(parser().parse(source), None, False)
+    tokens = parser().parse(source)
     return next(token.children for token in tokens if token.type == "inline")
 
 
 def _document(body: str):
-    tokens = rewrite(parser(inspect=True).parse(body), None, False)
+    tokens = parser(inspect=True).parse(body)
     images = []
     attachments: dict[str, tuple[str, list]] = {}
     for block in tokens:
         if block.type != "inline":
             continue
-        children = []
-        for token in block.children or []:
-            if token.type == "text":
-                lines = token.content.split("\n")
-                for index, line in enumerate(lines):
-                    if line:
-                        text = Token("text", "", 0, content=line)
-                        text.meta["literal"] = True
-                        children.append(text)
-                    if index < len(lines) - 1:
-                        children.append(Token("hardbreak", "br", 0))
-            else:
-                if token.type == "softbreak":
-                    # StructText rendered every embedded newline as <br>.
-                    token.type = "hardbreak"
-                children.append(token)
-        block.children = children
+        children = block.children or []
         for index, token in enumerate(children):
-            if token.type == "text":
-                # The SDK parser has already decoded entities such as leading
-                # &#32;. Mark text literal so serialization cannot trim it.
-                token.meta["literal"] = True
-            elif token.type == "image":
+            if token.type == "image":
                 token.meta["plain_source"] = token.attrs["src"]
                 images.append(
                     _ImageReference(
@@ -136,6 +110,7 @@ def _document(body: str):
 
 def _inline_text(children: list) -> str:
     parts = []
+    links = []
     for token in children:
         if token.type in ("text", "code_inline"):
             parts.append(token.content)
@@ -144,28 +119,30 @@ def _inline_text(children: list) -> str:
                 to_text(token.content)
                 or token.meta.get("plain_source", token.attrs["src"])
             )
-        elif token.type in ("softbreak", "hardbreak"):
+        elif token.type == "softbreak":
+            parts.append(" ")
+        elif token.type == "hardbreak":
             parts.append("\n")
         elif token.type == "html_inline":
             parts.append("[x]" if "checked=" in token.content else "[ ]")
-    text = "".join(parts)
-    if (
-        len(children) >= 2
-        and children[0].type == "link_open"
-        and children[-1].type == "link_close"
-    ):
-        text += ": " + children[0].attrs["href"]
-    return text
+        elif token.type == "link_open":
+            links.append((token.attrs["href"], len(parts)))
+        elif token.type == "link_close" and links:
+            href, start = links.pop()
+            label = "".join(parts[start:])
+            if urlsplit(href).scheme in ("http", "https", "mailto") and href not in (
+                label,
+                "mailto:" + label,
+            ):
+                parts.append(f" ({href})")
+    return "".join(parts)
 
 
 def _plain(tokens: list) -> str:
     parts = []
-    for index, token in enumerate(tokens):
+    for token in tokens:
         if token.type == "inline":
-            text = _inline_text(token.children or [])
-            if index and tokens[index - 1].type == "heading_open":
-                text += "\n"
-            parts.append(text)
+            parts.append(_inline_text(token.children or []))
         elif token.type in ("fence", "code_block"):
             parts.append(token.content)
     return "\n\n".join(part for part in parts if part)
@@ -188,6 +165,25 @@ def _html(tokens: list) -> str:
         ) or not md.validateLink(uri):
             raise ValueError("Unsafe rendering destination")
     return md.renderer.render(tokens, md.options, {})
+
+
+def _link(url: str) -> str:
+    """A clickable link; bare URLs are text in pushikoo-md-1."""
+    if re.fullmatch(r"https?://[^\s<>]+", url):
+        return f"<{url}>"
+    return escape(url)
+
+
+def compose(message: Message, timezone: str) -> str:
+    """Title, body and footer as one Markdown document."""
+    author = message.author.name if message.author else None
+    time = message.ts.astimezone(ZoneInfo(timezone)).strftime("%H:%M")
+    meta = " · ".join(value for value in (author, time, *message.details) if value)
+    footer = "\\\n".join(
+        [escape(meta), *(_link(str(url)) for url in message.urls if url)]
+    )
+    blocks = [escape(message.title or ""), message.body.strip(), footer]
+    return "\n\n".join(block for block in blocks if block)
 
 
 def _mime(value: str) -> tuple[str, str, str]:
@@ -222,9 +218,7 @@ async def build_email(
         email["Cc"] = ", ".join(instance.cc)
     # Bcc is only passed to SMTP in the envelope.
 
-    tokens, images, attachment_links = _document(
-        format_message(message, timezone=ctx.timezone)
-    )
+    tokens, images, attachment_links = _document(compose(message, ctx.timezone))
     related = []
     replacements: list[tuple[list, int, list]] = []
     for image in images:
